@@ -258,6 +258,78 @@ test("a session that never ran a command still swaps (the old failure mode)", as
   assert.match(harness.state.freshMessages[0], /resume me/);
 });
 
+test("disposing a headless child from the cached factory does not retire the parent API", async () => {
+  const parent = createHarness(freshCwd("child-disposed"));
+  extension(parent.pi);
+  await boot(parent);
+
+  const child = createHarness(parent.cwd);
+  child.ctx.hasUI = false;
+  extension(child.pi);
+  await boot(child);
+  await child.emit("session_shutdown", { reason: "quit" });
+  child.pi.sendUserMessage = async () => { throw new Error("child runtime disposed"); };
+
+  const result = await parent.callTool({ summary: "continue in the parent" });
+  assert.equal(result.details.status, "armed");
+  parent.state.idle = true;
+  await parent.emit("agent_settled", {});
+  assert.equal(await waitFor(() => parent.state.freshMessages.length === 1), true);
+  assert.equal(child.state.newSessionCalls.length, 0);
+  assert.equal(readSeed(parent.cwd), null);
+});
+
+test("a same-folder headless child neither drains the seed nor resets the parent's pending swap", async () => {
+  const parent = createHarness(freshCwd("child-pending"));
+  extension(parent.pi);
+  await boot(parent);
+  const key = Symbol.for("datcrazy-handoff.runtime.v1");
+  const runtime = globalThis[key];
+  const result = await parent.callTool({ summary: "pending parent work" });
+  assert.equal(result.details.status, "armed");
+  const seed = readSeed(parent.cwd);
+
+  const child = createHarness(parent.cwd);
+  child.ctx.hasUI = false;
+  child.state.idle = true;
+  extension(child.pi);
+  await boot(child);
+  await child.emit("agent_settled", {});
+  await child.emit("session_shutdown", { reason: "quit" });
+  assert.deepEqual(child.state.plainMessages, []);
+  assert.deepEqual(readSeed(parent.cwd), seed);
+  assert.equal(globalThis[key], runtime);
+  assert.equal(runtime.pending(), true);
+
+  parent.state.idle = true;
+  await parent.emit("agent_settled", {});
+  assert.equal(await waitFor(() => parent.state.freshMessages.length === 1), true);
+  assert.deepEqual(parent.state.freshMessages, [seed.continuation]);
+  assert.equal(readSeed(parent.cwd), null);
+});
+
+test("owner shutdown releases its runtime and leaves the seed for an interactive session", async () => {
+  const owner = createHarness(freshCwd("owner-shutdown"));
+  extension(owner.pi);
+  await boot(owner);
+  const key = Symbol.for("datcrazy-handoff.runtime.v1");
+  const runtime = globalThis[key];
+  assert.equal(await runtime.armSwap("resume after restart", { cwd: owner.cwd }), "armed");
+  await owner.emit("session_shutdown", { reason: "quit" });
+  assert.equal(runtime.pending(), false);
+  assert.equal(globalThis[key], undefined);
+  assert.equal(readSeed(owner.cwd).continuation, "resume after restart");
+
+  const next = createHarness(owner.cwd);
+  next.ctx.hasUI = true;
+  next.state.idle = true;
+  extension(next.pi);
+  await boot(next);
+  assert.equal(await waitFor(() => next.state.plainMessages.length === 1), true);
+  assert.deepEqual(next.state.plainMessages, ["resume after restart"]);
+  assert.equal(readSeed(owner.cwd), null);
+});
+
 test("a failed swap keeps the durable seed for the next session", async () => {
   const harness = createHarness(freshCwd("fail"));
   extension(harness.pi);

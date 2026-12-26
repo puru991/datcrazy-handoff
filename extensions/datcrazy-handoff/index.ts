@@ -151,15 +151,17 @@ export interface HandoffRuntimeV1 {
   pending(): boolean;
 }
 
-// ── Session-scoped state (one module instance == one session) ───────────────
-
-let _pi: ExtensionAPI | null = null;
-let _liveCtx: Pick<ExtensionContext, "isIdle" | "cwd" | "ui" | "model" | "modelRegistry" | "thinkingLevel" | "sessionManager"> | null = null;
-let _cmdCtx: ExtensionCommandContext | null = null;
-let _controller: HandoffController | null = null;
-let _armToken = "";
-let _armAck = "";
-let _armNotify: ((text: string, level?: NotifyLevel) => void) | null = null;
+// Pi caches the factory per cwd. A parent and an in-process subagent can
+// therefore share this module while their APIs and controllers have different lifetimes.
+interface HandoffSession {
+  pi: ExtensionAPI;
+  liveCtx: ExtensionContext | null;
+  cmdCtx: ExtensionCommandContext | null;
+  controller: HandoffController | null;
+  armToken: string;
+  armAck: string;
+  armNotify: ((text: string, level?: NotifyLevel) => void) | null;
+}
 
 function isPrintMode(): boolean {
   const argv = process.argv;
@@ -180,12 +182,12 @@ function safeCwd(ctx: Pick<ExtensionContext, "cwd"> | null): string | null {
   }
 }
 
-function currentCwd(): string {
-  return safeCwd(_cmdCtx) ?? safeCwd(_liveCtx) ?? process.cwd();
+function currentCwd(session: HandoffSession): string {
+  return safeCwd(session.cmdCtx) ?? safeCwd(session.liveCtx) ?? process.cwd();
 }
 
-function notify(text: string, level: NotifyLevel = "info"): void {
-  const target = _armNotify ?? null;
+function notifySession(session: HandoffSession, text: string, level: NotifyLevel = "info"): void {
+  const target = session.armNotify ?? null;
   if (target) {
     try {
       target(text, level);
@@ -195,7 +197,7 @@ function notify(text: string, level: NotifyLevel = "info"): void {
     }
   }
   try {
-    (_cmdCtx ?? _liveCtx)?.ui?.notify(text, level);
+    (session.cmdCtx ?? session.liveCtx)?.ui?.notify(text, level);
   } catch {
     /* best effort */
   }
@@ -211,12 +213,12 @@ function sessionFileOf(ctx: Pick<ExtensionContext, "sessionManager"> | null): st
 
 // ── Controller ──────────────────────────────────────────────────────────────
 
-async function runSwap(armed: { text: string; cwd: string; parentSession?: string; runtime?: HandoffRuntimeState; seedKey?: string }): Promise<{
+async function runSwap(session: HandoffSession, armed: { text: string; cwd: string; parentSession?: string; runtime?: HandoffRuntimeState; seedKey?: string }): Promise<{
   ok: boolean;
   cancelled?: boolean;
   reason?: string;
 }> {
-  const ctx = _cmdCtx;
+  const ctx = session.cmdCtx;
   if (!ctx) return { ok: false, reason: "no command context" };
   const coordination = replacementCoordination();
   const operation: ReplacementOperation = {
@@ -283,42 +285,41 @@ function decodeRestoreRequest(payload: string): { token: string; runtime?: Hando
 }
 
 async function restoreRuntimeForContext(
+  session: HandoffSession,
   runtime: HandoffRuntimeState | undefined,
   ctx: Pick<ExtensionContext, "modelRegistry">,
 ): Promise<void> {
   if (!runtime) return;
-  if (!_pi) throw new Error("replacement runtime is unavailable");
   const model = ctx.modelRegistry.find(runtime.provider, runtime.model);
   if (!model) throw new Error(`could not restore active model ${runtime.provider}/${runtime.model} (unavailable)`);
-  const selected = await _pi.setModel(model);
+  const selected = await session.pi.setModel(model);
   if (selected === false) throw new Error(`could not restore active model ${runtime.provider}/${runtime.model} (unauthenticated)`);
   if (runtime.thinking) {
-    _pi.setThinkingLevel(runtime.thinking as never);
-    if (_pi.getThinkingLevel() !== runtime.thinking) {
+    session.pi.setThinkingLevel(runtime.thinking as never);
+    if (session.pi.getThinkingLevel() !== runtime.thinking) {
       throw new Error(`could not restore thinking level ${runtime.thinking} for ${runtime.provider}/${runtime.model}`);
     }
   }
 }
 
-async function restoreCurrentRuntime(runtime?: HandoffRuntimeState): Promise<void> {
-  await restoreRuntimeForContext(runtime, _liveCtx as Pick<ExtensionContext, "modelRegistry">);
+async function restoreCurrentRuntime(session: HandoffSession, runtime?: HandoffRuntimeState): Promise<void> {
+  await restoreRuntimeForContext(session, runtime, session.liveCtx as Pick<ExtensionContext, "modelRegistry">);
 }
 
-async function runDeliver(armed: { text: string; cwd: string; runtime?: HandoffRuntimeState; seedKey?: string }): Promise<{
+async function runDeliver(session: HandoffSession, armed: { text: string; cwd: string; runtime?: HandoffRuntimeState; seedKey?: string }): Promise<{
   ok: boolean;
   cancelled?: boolean;
   reason?: string;
 }> {
   try {
-    if (!_pi) throw new Error("live extension runtime is unavailable");
     if (!ownsSeed(armed.cwd, armed.seedKey)) {
       throw new Error("handoff seed was superseded before restoration");
     }
-    await restoreCurrentRuntime(armed.runtime);
+    await restoreCurrentRuntime(session, armed.runtime);
     if (!ownsSeed(armed.cwd, armed.seedKey)) {
       throw new Error("handoff seed was superseded before continuation");
     }
-    await _pi.sendUserMessage(armed.text);
+    await session.pi.sendUserMessage(armed.text);
     // Consume only the exact seed this delivery was armed for. A newer
     // handoff written by the continuing session must remain untouched.
     consumeOwnedSeed(armed.cwd, armed.seedKey);
@@ -335,20 +336,20 @@ function positiveEnv(name: string): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-function controller(): HandoffController {
-  if (_controller) return _controller;
-  _controller = createHandoffController({
+function controller(session: HandoffSession): HandoffController {
+  if (session.controller) return session.controller;
+  session.controller = createHandoffController({
     tickMs: positiveEnv("DATCRAZY_HANDOFF_TICK_MS"),
     deadlineMs: positiveEnv("DATCRAZY_HANDOFF_SWAP_TIMEOUT_MS"),
     isIdle: () => {
       try {
-        return _liveCtx?.isIdle?.() ?? true;
+        return session.liveCtx?.isIdle?.() ?? true;
       } catch {
         return true;
       }
     },
-    run: async (armed) => (armed.kind === "deliver" ? runDeliver(armed) : runSwap(armed)),
-    notify,
+    run: async (armed) => (armed.kind === "deliver" ? runDeliver(session, armed) : runSwap(session, armed)),
+    notify: (text, level) => notifySession(session, text, level),
     onDone: () => {
       // runSwap/runDeliver compare-and-consume the exact owned seed.
     },
@@ -358,12 +359,12 @@ function controller(): HandoffController {
       // process may already have published a newer generation.
     },
   });
-  return _controller;
+  return session.controller;
 }
 
-function resetController(): void {
-  _controller?.dispose();
-  _controller = null;
+function resetController(session: HandoffSession): void {
+  session.controller?.dispose();
+  session.controller = null;
 }
 
 // ── Arming ──────────────────────────────────────────────────────────────────
@@ -397,12 +398,12 @@ interface ArmOptions {
  * durable seed stays in place if even that fails.
  */
 async function armContinuation(
+  session: HandoffSession,
   continuation: string,
   opts: ArmOptions,
 ): Promise<ArmStatus> {
-  if (!_pi) return "unsupported";
   const runtime = opts.runtime ?? (() => {
-    const selected = spawnOptionsFromCtx(_liveCtx);
+    const selected = spawnOptionsFromCtx(session, session.liveCtx);
     return selected.provider && selected.model
       ? { provider: selected.provider, model: selected.model, ...(selected.thinking ? { thinking: selected.thinking } : {}) }
       : undefined;
@@ -420,24 +421,24 @@ async function armContinuation(
       opts.seedKey = null;
     }
   }
-  if (isPrintMode()) return spawnSuccessorFor(continuation, opts, "unsupported");
+  if (isPrintMode()) return spawnSuccessorFor(session, continuation, opts, "unsupported");
   const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  _armToken = token;
-  _armAck = "";
-  _armNotify = opts.notifyOverride ?? null;
+  session.armToken = token;
+  session.armAck = "";
+  session.armNotify = opts.notifyOverride ?? null;
   try {
-    await _pi.sendUserMessage(`/${COMMAND_NAME} __arm ${token}`, { expandPromptTemplates: true });
+    await session.pi.sendUserMessage(`/${COMMAND_NAME} __arm ${token}`, { expandPromptTemplates: true });
   } catch {
-    _armNotify = null;
-    _armToken = "";
-    return spawnSuccessorFor(continuation, opts, "no-command-ctx");
+    session.armNotify = null;
+    session.armToken = "";
+    return spawnSuccessorFor(session, continuation, opts, "no-command-ctx");
   }
-  if (_armAck !== token) {
-    _armNotify = null;
-    _armToken = "";
-    return spawnSuccessorFor(continuation, opts, "no-command-ctx");
+  if (session.armAck !== token) {
+    session.armNotify = null;
+    session.armToken = "";
+    return spawnSuccessorFor(session, continuation, opts, "no-command-ctx");
   }
-  controller().arm({
+  controller(session).arm({
     kind: "swap",
     text: continuation,
     cwd: opts.cwd,
@@ -446,7 +447,7 @@ async function armContinuation(
     seedKey: opts.seedKey ?? undefined,
     runtime: opts.runtime,
   });
-  controller().kick();
+  controller(session).kick();
   return "armed";
 }
 
@@ -456,6 +457,7 @@ async function armContinuation(
  * so the caller keeps its durable-seed message.
  */
 function spawnSuccessorFor(
+  session: HandoffSession,
   continuation: string,
   opts: ArmOptions,
   onFailure: ArmStatus,
@@ -474,7 +476,8 @@ function spawnSuccessorFor(
   });
   if (!result.ok) return onFailure;
   consumeOwnedSeed(opts.cwd, opts.seedKey);
-  notify(
+  notifySession(
+    session,
     `Handoff: successor session started in ${opts.cwd} (pid ${result.pid}). ` +
       `This process can stop; the work continues there. Log: ${result.logPath}`,
     "info",
@@ -484,6 +487,7 @@ function spawnSuccessorFor(
 
 /** Session facts for a successor, read defensively off any ctx. */
 function spawnOptionsFromCtx(
+  session: HandoffSession,
   ctx: Pick<ExtensionContext, "model" | "thinkingLevel" | "sessionManager"> | null,
 ): SpawnOptions {
   const out: SpawnOptions = {};
@@ -503,7 +507,7 @@ function spawnOptionsFromCtx(
   // Read that API only while capturing the current runtime, never after replace.
   if (!out.thinking) {
     try {
-      const level = _pi?.getThinkingLevel?.();
+      const level = session.pi.getThinkingLevel?.();
       if (level) out.thinking = level;
     } catch { /* best effort */ }
   }
@@ -512,6 +516,7 @@ function spawnOptionsFromCtx(
 
 /** Registry/remote entry point — same arming path, explicit options. */
 async function armSwap(
+  session: HandoffSession,
   continuation: string,
   opts?: {
     cwd?: string;
@@ -526,14 +531,14 @@ async function armSwap(
   },
 ): Promise<ArmStatus> {
   if (!continuation?.trim()) return "unsupported";
-  const captured = spawnOptionsFromCtx(_liveCtx);
+  const captured = spawnOptionsFromCtx(session, session.liveCtx);
   const runtime = opts?.runtime ?? (captured.provider && captured.model
     ? { provider: captured.provider, model: captured.model, ...(captured.thinking ? { thinking: captured.thinking } : {}) }
     : opts?.provider && opts?.model
       ? { provider: opts.provider, model: opts.model, ...(opts.thinking ? { thinking: opts.thinking } : {}) }
       : undefined);
-  return await armContinuation(continuation, {
-    cwd: opts?.cwd ?? currentCwd(),
+  return await armContinuation(session, continuation, {
+    cwd: opts?.cwd ?? currentCwd(session),
     parentSession: opts?.parentSession,
     artifactPath: opts?.artifactPath,
     notifyOverride: opts?.notify,
@@ -570,8 +575,20 @@ function announceLoad(ctx: ExtensionContext): void {
 // ── Extension factory ───────────────────────────────────────────────────────
 
 const extension = (pi: ExtensionAPI): void => {
-  _pi = pi;
-  _cmdCtx = null;
+  const session: HandoffSession = {
+    pi, liveCtx: null, cmdCtx: null, controller: null,
+    armToken: "", armAck: "", armNotify: null,
+  };
+  const notify = (text: string, level?: NotifyLevel) => notifySession(session, text, level);
+  const globals = globalThis as Record<symbol, unknown>;
+  const runtime: HandoffRuntimeV1 = {
+    version: 1,
+    armSwap: (text, opts) => armSwap(session, text, opts),
+    pending: () => session.controller?.status().armed ?? false,
+  };
+  // Expose the first runtime at registration, but wait for session_start to
+  // identify an interactive replacement before changing an existing binding.
+  globals[RUNTIME_KEY] ??= runtime;
 
   pi.registerTool({
     name: TOOL_NAME,
@@ -625,7 +642,7 @@ const extension = (pi: ExtensionAPI): void => {
           details: { ok: false, code: "invalid_input" },
         };
       }
-      if (controller().status().armed) {
+      if (controller(session).status().armed) {
         return {
           content: [
             {
@@ -639,7 +656,7 @@ const extension = (pi: ExtensionAPI): void => {
         };
       }
 
-      const selected = spawnOptionsFromCtx(ctx);
+      const selected = spawnOptionsFromCtx(session, ctx);
       const runtime = selected.provider && selected.model
         ? { provider: selected.provider, model: selected.model, ...(selected.thinking ? { thinking: selected.thinking } : {}) }
         : undefined;
@@ -677,13 +694,13 @@ const extension = (pi: ExtensionAPI): void => {
         };
       }
 
-      const status = await armContinuation(written.artifact.continuation_prompt, {
+      const status = await armContinuation(session, written.artifact.continuation_prompt, {
         cwd: rootDecision.root,
         parentSession: written.artifact.session_file || undefined,
         artifactPath: written.path,
         runtime: written.artifact.runtime,
         seedKey: publishedSeedKey,
-        spawn: spawnOptionsFromCtx(ctx),
+        spawn: spawnOptionsFromCtx(session, ctx),
         requireRuntime: true,
       });
 
@@ -752,7 +769,7 @@ const extension = (pi: ExtensionAPI): void => {
         .filter((option) => option.startsWith(prefix))
         .map((option) => ({ value: option, label: option })),
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      _cmdCtx = ctx;
+      session.cmdCtx = ctx;
       const trimmed = args.trim();
       const spaceAt = trimmed.indexOf(" ");
       const head = spaceAt === -1 ? trimmed : trimmed.slice(0, spaceAt);
@@ -762,9 +779,9 @@ const extension = (pi: ExtensionAPI): void => {
       // Internal: the arm handshake issued by the tool. Acknowledges the token
       // so the caller knows a real command context was captured.
       if (head === "__arm") {
-        if (rest === _armToken) {
-          _armAck = rest;
-          controller().kick();
+        if (rest === session.armToken) {
+          session.armAck = rest;
+          controller(session).kick();
         }
         return;
       }
@@ -778,13 +795,13 @@ const extension = (pi: ExtensionAPI): void => {
             !ownsSeed(coordination.operation.cwd, coordination.operation.seedKey)) {
           throw new Error("replacement operation is no longer current");
         }
-        await restoreRuntimeForContext(request.runtime, ctx);
+        await restoreRuntimeForContext(session, request.runtime, ctx);
         coordination.restoreAck = { token: request.token, payload: rest };
         return;
       }
 
       if (head === "" || head === "status") {
-        const state = controller().status();
+        const state = controller(session).status();
         const seed = readSeed(cwd);
         const lines = [
           state.armed
@@ -811,7 +828,7 @@ const extension = (pi: ExtensionAPI): void => {
       }
 
       if (head === "cancel") {
-        const wasArmed = controller().cancel();
+        const wasArmed = controller(session).cancel();
         unlinkSeed(cwd);
         notify(wasArmed ? "Pending handoff cancelled." : "No pending handoff; seed cleared.", "info");
         return;
@@ -853,12 +870,12 @@ const extension = (pi: ExtensionAPI): void => {
             runtime = seed.runtime;
           }
         }
-        const status = await armContinuation(continuation, {
+        const status = await armContinuation(session, continuation, {
           cwd,
           artifactPath,
           runtime,
           notifyOverride: (text, level) => ctx.ui?.notify?.(text, level ?? "info"),
-          spawn: spawnOptionsFromCtx(ctx),
+          spawn: spawnOptionsFromCtx(session, ctx),
         });
         if (status === "armed") {
           notify("Handoff armed: a fresh session starts as soon as this turn ends.", "info");
@@ -886,12 +903,16 @@ const extension = (pi: ExtensionAPI): void => {
   });
 
   pi.on("session_start", (event, ctx) => {
-    _liveCtx = ctx;
-    _cmdCtx = null;
-    _armNotify = null;
-    _armToken = "";
-    _armAck = "";
-    resetController();
+    session.liveCtx = ctx;
+    session.cmdCtx = null;
+    session.armNotify = null;
+    session.armToken = "";
+    session.armAck = "";
+    resetController(session);
+    // A background session in the same folder must not pick up the parent's
+    // durable seed or take over the public datcrazy-remote runtime.
+    if (ctx.hasUI === false) return;
+    globals[RUNTIME_KEY] = runtime;
     announceLoad(ctx);
     const reason = (event as { reason?: string } | undefined)?.reason ?? "startup";
     // The replacement callback drains this seed through the fresh extension
@@ -905,7 +926,7 @@ const extension = (pi: ExtensionAPI): void => {
     const seed = readSeed(cwd);
     if (!seed) return;
     notify("Resuming handed-off work in a fresh session.", "info");
-    controller().arm({
+    controller(session).arm({
       kind: "deliver",
       text: seed.continuation,
       cwd,
@@ -913,21 +934,18 @@ const extension = (pi: ExtensionAPI): void => {
       seedKey: seedKey(seed) ?? undefined,
       runtime: seed.runtime,
     });
-    controller().kick();
+    controller(session).kick();
   });
 
   // A turn just settled: this is the earliest safe moment to swap.
   pi.on("agent_settled", () => {
-    controller().kick();
+    session.controller?.kick();
   });
 
-  // Interop: other datcrazy addons (datcrazy-remote's datcrazy_handoff tool)
-  // delegate the swap here instead of duplicating the command-ctx dance.
-  (globalThis as Record<symbol, unknown>)[RUNTIME_KEY] = {
-    version: 1,
-    armSwap,
-    pending: () => controller().status().armed,
-  } satisfies HandoffRuntimeV1;
+  pi.on("session_shutdown", () => {
+    resetController(session);
+    if (globals[RUNTIME_KEY] === runtime) delete globals[RUNTIME_KEY];
+  });
 };
 
 export default extension;

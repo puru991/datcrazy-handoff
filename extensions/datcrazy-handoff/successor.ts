@@ -21,7 +21,7 @@
  */
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, realpathSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { handoffHome } from "./artifact.ts";
@@ -111,17 +111,17 @@ export interface PiEntry {
  */
 export function resolvePiEntry(argv: readonly string[] = process.argv): PiEntry | null {
   const execPath = argv[0];
-  const entry = argv[1];
-  if (!execPath || !entry) return null;
-  if (!/\.(js|cjs|mjs|ts)$/i.test(entry)) return null;
-  const name = basename(entry).toLowerCase();
-  if (name !== "cli.js" && !/pi-coding-agent/i.test(entry)) return null;
+  if (!execPath || !argv[1]) return null;
   try {
+    // npm can leave argv[1] pointing at the extensionless .bin/pi symlink.
+    const entry = realpathSync(argv[1]);
+    if (!/\.(js|cjs|mjs|ts)$/i.test(entry)) return null;
+    if (basename(entry).toLowerCase() !== "cli.js" && !/pi-coding-agent/i.test(entry)) return null;
     if (!statSync(entry).isFile()) return null;
+    return { execPath, entry };
   } catch {
     return null;
   }
-  return { execPath, entry };
 }
 
 /**

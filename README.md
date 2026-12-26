@@ -6,7 +6,7 @@ Autonomous, durable **session handoff** for the [Pi coding agent](https://pi.dev
 
 Summarize the work, swap to a fresh session, and keep going — without a human
 pressing `/new`. If the swap cannot happen right now, the continuation is
-already on disk: the next session in that folder resumes it automatically.
+already on disk: the next interactive session in that folder resumes it automatically.
 
 - **Tool:** `handoff`
 - **Command:** `/datcrazy-handoff status | list | resume | cancel`
@@ -83,6 +83,12 @@ Three Pi constraints shape the design; each one is covered by a test.
    replace its own session, a successor process continues the work instead — see
    below.
 
+Pi can reuse the extension factory for a parent and its in-process subagents.
+Each instance keeps its own command context and swap controller. A background
+session (`ctx.hasUI === false`) leaves the parent's pending continuation and
+interop runtime alone. Shutting down the owner stops its idle poll and keeps
+any undelivered seed for the next interactive session.
+
 Folder identity is canonicalized (realpath, slash style, case on Windows), so a
 handoff written at `C:/x/proj` is found by a session booting in `C:\x\proj`.
 
@@ -108,7 +114,7 @@ A handoff never dead-ends. In order of preference:
    chain at 25 restarts.
 3. **Durable seed** — if no successor can be started either (an embedded host with
    no `pi` entry point), the continuation waits on disk: `/datcrazy-handoff resume`
-   or the next session in that folder picks it up.
+   or the next interactive session in that folder picks it up.
 
 ## Interop
 

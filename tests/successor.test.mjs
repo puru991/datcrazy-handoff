@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -53,6 +53,14 @@ const PI_ARGV = [
   "abc123",
   "summarize the repo and hand off",
 ];
+
+test("resolvePiEntry follows a node_modules/.bin/pi symlink to the Pi CLI", { skip: process.platform === "win32" }, () => {
+  const bin = join(cliDir, "node_modules", ".bin");
+  mkdirSync(bin, { recursive: true });
+  const link = join(bin, "pi");
+  symlinkSync(cliEntry, link);
+  assert.deepEqual(resolvePiEntry([PI_ARGV[0], link]), { execPath: PI_ARGV[0], entry: cliEntry });
+});
 
 test("resolvePiEntry accepts a pi CLI entry and rejects anything else", () => {
   assert.deepEqual(resolvePiEntry(PI_ARGV), { execPath: PI_ARGV[0], entry: cliEntry });
