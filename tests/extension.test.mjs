@@ -71,6 +71,7 @@ function createHarness(cwd, { dispatchCommands = true, model = { provider: "live
     replacementExtension: null,
     onFreshContinuation: null,
     failFreshContinuation: false,
+    freshStale: false,
     parentSession: "/sessions/parent.jsonl",
     models: model ? new Map([[`${model.provider}/${model.id}`, model]]) : new Map(),
   };
@@ -110,7 +111,11 @@ function createHarness(cwd, { dispatchCommands = true, model = { provider: "live
       }
       const fresh = {
         cwd,
-        ui,
+        // Pi throws on any read of a replaced session's ctx (assertActive).
+        get ui() {
+          if (state.freshStale) throw new Error("This extension ctx is stale after session replacement or reload.");
+          return ui;
+        },
         get model() {
           return state.model;
         },
@@ -655,4 +660,21 @@ test("cache-busted fresh module ACKs the old callback and does not overwrite a n
   await harness.emit("agent_settled", {});
   assert.equal(await waitFor(() => harness.state.notified.some((n) => n.level === "error")), true);
   assert.equal(readSeed(harness.cwd).continuation, "next handoff after rejection");
+});
+
+test("a continuation that hands off again does not touch the replaced ctx", async () => {
+  const harness = createHarness(freshCwd("double-handoff"));
+  // sendUserMessage(continuation) resolves only when the continuation run ends; if that run hands off
+  // again, Pi has replaced the session by then and the `fresh` ctx is stale.
+  harness.state.onFreshContinuation = async () => {
+    harness.state.freshStale = true;
+  };
+  extension(harness.pi);
+  await boot(harness);
+  await harness.callTool({ summary: "first handoff" });
+  harness.state.idle = true;
+  await harness.emit("agent_settled", {});
+  assert.equal(await waitFor(() => harness.state.freshMessages.length === 1), true);
+  assert.ok(harness.state.notified.some((n) => n.text.startsWith("Handoff complete")));
+  assert.equal(readSeed(harness.cwd), null);
 });
