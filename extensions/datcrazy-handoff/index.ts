@@ -245,9 +245,13 @@ async function runSwap(armed: { text: string; cwd: string; parentSession?: strin
         if (!ownsSeed(operation.cwd, operation.seedKey)) {
           throw new Error("handoff seed was superseded before continuation");
         }
+        // Notify before the continuation: sendUserMessage resolves only when the
+        // continuation run ends, and that run may itself hand off again, which
+        // replaces this session and makes `fresh` stale. Do not touch `fresh`
+        // after the await.
+        fresh.ui?.notify?.("Handoff complete: continuing in a fresh session.", "info");
         await fresh.sendUserMessage(armed.text);
         consumeOwnedSeed(operation.cwd, operation.seedKey);
-        fresh.ui?.notify?.("Handoff complete: continuing in a fresh session.", "info");
       },
     });
     if (result?.cancelled) {
